@@ -212,3 +212,29 @@ git show HEAD
   - *(Optional, recommended)* `CRON_SECRET` — a random secret string; Vercel automatically sends `Authorization: Bearer <CRON_SECRET>` when invoking Cron Jobs.
 - [ ] **Verify Cron Registration**: After pushing to `main` and Vercel finishes deploying, go to **Vercel Dashboard → Project → Settings → Cron Jobs** and confirm `/api/keep-alive` (`0 9 * * *`) is listed. You can trigger a manual test run from that screen and inspect the response in **Logs**.
 - [ ] **Render Backend Deploy**: Confirm Render deploys the updated `backend/app/api/routes/health.py` and test `GET https://<your-render-url>/health/supabase` returns `{"status":"ok"}`.
+
+---
+
+## 7. Follow-Up Backend Fixes: Groq Models, Web Search Order & CORS Hardening
+
+During live production testing on `https://cognerastudy.vercel.app`, Render logs revealed why a single chat message was hitting **Gemini + Groq (4 failures) + OpenRouter**:
+- All 4 previously hardcoded Groq models (`llama-3.1-8b-instant`, `llama-3.3-70b-versatile`, `mixtral-8x7b-32768`, `gemma2-9b-it`) had been removed/decommissioned on Groq (`404 model_not_found` / `400 model_decommissioned`), forcing every Smart Route (`auto`) chat to fail 4 times on Groq before falling back to OpenRouter.
+- `tool_search_web()` called Gemini's `web_search` *before* free DuckDuckGo, burning a Gemini API call on every single non-document message.
+- `CORS_ORIGINS` did not strip trailing slashes (`/`), so entering `https://cognerastudy.vercel.app/` in Render caused preflight CORS rejections.
+
+### Files Updated in This Follow-Up
+1. **`backend/app/services/multi_model_client.py`**:
+   - Replaced the 4 deprecated Groq models with active free-tier models verified against `GET https://api.groq.com/openai/v1/models`:
+     1. `qwen/qwen3.8-27b` *(primary — clean direct output, fast)*
+     2. `openai/gpt-oss-20b` *(fallback #1 — with `reasoning_effort: "low"`)*
+     3. `openai/gpt-oss-120b` *(fallback #2 — with `reasoning_effort: "low"`)*
+   - Applied `GROQ_MODELS` consistently across both `stream_groq_qwen()`, `stream_multi_provider_text()`, and `generate_multi_provider_json()`.
+2. **`backend/app/api/routes/chat.py`**:
+   - Updated `tool_search_web()` to run zero-API-key DuckDuckGo (`perform_free_web_search`) **first**, falling back to Gemini `web_search` only if DuckDuckGo returns no results (wrapped in `try/except`).
+   - Updated the remaining `stream_groq_qwen` fallback call from `llama-3.3-70b-versatile` to `qwen/qwen3.8-27b`.
+3. **`backend/app/core/config.py`**:
+   - Hardened `Settings.cors_origin_list` to strip whitespace, surrounding quotes, and trailing slashes (`rstrip("/")`) automatically.
+
+### Expected API Usage After This Fix
+- A normal non-document chat in Smart Route (`auto`) now uses **free DuckDuckGo** for web context + **1 single Groq call (`qwen/qwen3.8-27b`)** for the response — **0 Gemini calls** and **0 OpenRouter calls** unless Groq hits a rate limit.
+

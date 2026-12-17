@@ -82,9 +82,16 @@ async def stream_openrouter_deepseek(
                         continue
 
 
+GROQ_MODELS = [
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
+]
+
+
 async def stream_groq_qwen(
     messages: list[dict],
-    model: str = "llama-3.1-8b-instant",
+    model: str = "qwen/qwen3.8-27b",
 ) -> AsyncIterator[dict]:
     all_groq_keys = get_all_groq_keys()
     if not all_groq_keys:
@@ -98,20 +105,22 @@ async def stream_groq_qwen(
             if role in ("system", "user", "assistant") and content:
                 formatted_messages.append({"role": role, "content": content})
 
-    # Order of models to try: llama-3.1-8b-instant FIRST (500k TPM limit!), then 70b, then mixtral
-    models_to_try = ["llama-3.1-8b-instant", "llama-3.3-70b-versatile", "mixtral-8x7b-32768", "gemma2-9b-it"]
+    # Active Groq free-tier models: qwen3.8-27b FIRST (clean direct answers), then gpt-oss-20b / 120b
+    models_to_try = list(GROQ_MODELS)
     if model in models_to_try:
         models_to_try.remove(model)
         models_to_try.insert(0, model)
 
     last_err = None
     for target_model in models_to_try:
-        payload = {
+        payload: dict[str, Any] = {
             "model": target_model,
             "messages": formatted_messages,
             "stream": True,
             "temperature": 0.3,
         }
+        if target_model.startswith("openai/gpt-oss"):
+            payload["reasoning_effort"] = "low"
 
         for attempt_idx in range(max(1, len(all_groq_keys))):
             api_key = get_groq_key()
@@ -246,11 +255,11 @@ async def stream_multi_provider_text(
         except Exception as e:
             logger.warning(f"DeepSeek direct call failed ({e}), falling back to auto cascade…")
 
-    # 1. Primary Choice: Groq with ultra-high 500k TPM rate limit model (llama-3.1-8b-instant)
+    # 1. Primary Choice: Groq with active free-tier model (qwen/qwen3.8-27b)
     if has_groq:
         try:
-            yield {"type": "trace", "step": "Thinking (Groq 500t/s)…"}
-            async for chunk in stream_groq_qwen(messages, "llama-3.1-8b-instant"):
+            yield {"type": "trace", "step": "Thinking (Groq)…"}
+            async for chunk in stream_groq_qwen(messages, GROQ_MODELS[0]):
                 yield chunk
             return
         except Exception as e:
@@ -301,7 +310,7 @@ def generate_multi_provider_json(prompt: str) -> str:
 
     all_groq_keys = get_all_groq_keys()
 
-    for model_name in ["llama-3.1-8b-instant", "llama-3.3-70b-versatile", "mixtral-8x7b-32768"]:
+    for model_name in GROQ_MODELS:
         for attempt_idx in range(max(1, len(all_groq_keys))):
             groq_key = get_groq_key()
             if groq_key:
@@ -311,12 +320,14 @@ def generate_multi_provider_json(prompt: str) -> str:
                         "Authorization": f"Bearer {groq_key}",
                         "Content-Type": "application/json",
                     }
-                    payload = {
+                    payload: dict[str, Any] = {
                         "model": model_name,
                         "messages": [{"role": "user", "content": prompt}],
                         "temperature": 0.2,
                         "response_format": {"type": "json_object"},
                     }
+                    if model_name.startswith("openai/gpt-oss"):
+                        payload["reasoning_effort"] = "low"
                     with httpx.Client(timeout=25.0) as client:
                         resp = client.post(GROQ_URL, headers=headers, json=payload)
                         if resp.status_code == 200:

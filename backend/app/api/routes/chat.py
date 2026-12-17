@@ -314,9 +314,13 @@ async def tool_search_documents(
 
 async def tool_search_web(query: str, num_results: int = 5) -> dict[str, Any]:
     from app.services.web_search_helper import perform_free_web_search
-    results = await asyncio.to_thread(web_search, query, num_results)
+    results = await asyncio.to_thread(perform_free_web_search, query, num_results)
     if not results:
-        results = await asyncio.to_thread(perform_free_web_search, query, num_results)
+        try:
+            results = await asyncio.to_thread(web_search, query, num_results)
+        except Exception as e:
+            logger.warning(f"Gemini web_search fallback failed: {e}")
+            results = []
     return {
         "results": results,
         "count": len(results),
@@ -575,7 +579,7 @@ async def stream_ask(req: AskRequest, user: CurrentUser = Depends(get_current_us
                             yield f"data: {json.dumps({'type': 'text', 'content': chunk})}\n\n"
                     except Exception as web_stream_err:
                         logger.warning(f"Gemini web stream failed ({web_stream_err}), using Groq fallback...")
-                        async for chunk in stream_groq_qwen([{"role": "user", "content": fallback_prompt}], "llama-3.3-70b-versatile"):
+                        async for chunk in stream_groq_qwen([{"role": "user", "content": fallback_prompt}], "qwen/qwen3.8-27b"):
                             if chunk.get("type") == "text":
                                 yield f"data: {json.dumps({'type': 'text', 'content': chunk['content']})}\n\n"
                 else:
