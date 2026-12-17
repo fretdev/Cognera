@@ -1,7 +1,7 @@
 from fastapi import APIRouter, HTTPException
 
 from app.services.gemini_client import generate_text
-from app.db.supabase_client import get_supabase
+from app.db.supabase_client import get_supabase, call_supabase
 
 router = APIRouter(prefix="/health", tags=["health"])
 
@@ -15,7 +15,9 @@ def health():
 def health_supabase():
     """Confirms the backend can reach Supabase with the configured credentials."""
     try:
-        get_supabase().table("documents").select("id").limit(1).execute()
+        call_supabase(
+            lambda: get_supabase().table("documents").select("id").limit(1).execute()
+        )
         return {"status": "ok"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Supabase check failed: {e}")
