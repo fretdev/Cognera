@@ -84,6 +84,11 @@ async def upload_document(
     }).execute())
 
     # Chunk → embed → store
+    import time as _time
+    from app.core.config import settings
+    from app.services.usage_logger import estimate_tokens, log_api_usage
+
+    embed_start = _time.perf_counter()
     chunks = chunk_text(text)
     rows   = [
         {"document_id": doc_id, "user_id": user.id,
@@ -94,6 +99,18 @@ async def upload_document(
     if rows:
         call_supabase(lambda: get_supabase()
             .table("document_chunks").insert(rows).execute())
+        log_api_usage(
+            provider="gemini",
+            model=settings.gemini_embedding_model,
+            endpoint="embedding",
+            status="ok",
+            user_id=user.id,
+            user_email=user.email,
+            prompt_tokens=estimate_tokens(text),
+            completion_tokens=0,
+            total_tokens=estimate_tokens(text),
+            latency_ms=int((_time.perf_counter() - embed_start) * 1000),
+        )
 
     return {"document_id": doc_id, "title": filename, "chunks_created": len(rows)}
 

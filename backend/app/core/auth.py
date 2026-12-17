@@ -6,7 +6,8 @@ from dataclasses import dataclass
 import httpx
 import time
 
-from fastapi import Header, HTTPException
+from fastapi import Depends, Header, HTTPException
+from app.core.config import settings
 from app.db.supabase_client import get_supabase
 
 
@@ -41,3 +42,15 @@ def get_current_user(authorization: str = Header(default="")) -> CurrentUser:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
 
     return CurrentUser(id=result.user.id, email=result.user.email)
+
+
+def is_admin_email(email: str | None) -> bool:
+    if not email:
+        return False
+    return email.strip().lower() in settings.admin_email_set
+
+
+def require_admin(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
+    if not is_admin_email(user.email):
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return user

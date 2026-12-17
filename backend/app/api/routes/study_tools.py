@@ -61,7 +61,9 @@ commentary, in this exact shape:
 Questions should test understanding, not just word-for-word recall. Answers
 should be concise (1-3 sentences)."""
 
-    raw = generate_multi_provider_json(prompt)
+    raw = generate_multi_provider_json(
+        prompt, user_id=user.id, user_email=user.email, endpoint="flashcards"
+    )
 
     try:
         items = json.loads(raw)
@@ -151,7 +153,9 @@ Each question must have exactly 4 options. correct_option is the
 zero-based index of the correct answer in the options array. Make
 distractors plausible, not obviously wrong."""
 
-    raw = generate_multi_provider_json(prompt)
+    raw = generate_multi_provider_json(
+        prompt, user_id=user.id, user_email=user.email, endpoint="quiz"
+    )
 
     try:
         items = json.loads(raw)

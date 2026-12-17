@@ -549,7 +549,13 @@ async def stream_ask(req: AskRequest, user: CurrentUser = Depends(get_current_us
 
             # Pass tools=None because pre-retrieval has already injected document/web context into system prompt!
             async for evt in stream_multi_provider_text(
-                messages, tools=None, execute_tool=None, preferred_model=req.preferred_model
+                messages,
+                tools=None,
+                execute_tool=None,
+                preferred_model=req.preferred_model,
+                user_id=user.id,
+                user_email=user.email,
+                endpoint="chat",
             ):
                 if evt["type"] == "trace":
                     trace.append(evt)

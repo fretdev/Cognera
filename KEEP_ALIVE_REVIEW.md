@@ -238,3 +238,22 @@ During live production testing on `https://cognerastudy.vercel.app`, Render logs
 ### Expected API Usage After This Fix
 - A normal non-document chat in Smart Route (`auto`) now uses **free DuckDuckGo** for web context + **1 single Groq call (`qwen/qwen3.8-27b`)** for the response — **0 Gemini calls** and **0 OpenRouter calls** unless Groq hits a rate limit.
 
+---
+
+## 8. Creator-Only Admin Dashboard (`/admin`)
+
+Added a centralized, creator-only monitoring dashboard to inspect app-wide growth, AI provider usage, token consumption, Groq's daily free-tier pool, and recent API logs directly inside Cognera.
+
+### Files Added / Updated
+- **`backend/db/migration_api_usage.sql`** *(Added)*: Creates `api_usage_logs` with indexes and strict RLS (no public client policies — backend `service_role` only).
+- **`backend/app/core/config.py` & `backend/app/core/auth.py`**: Added `ADMIN_EMAILS` env var (comma-separated, case-insensitive) and `require_admin` dependency (`403 Forbidden` for non-admin accounts).
+- **`backend/app/services/usage_logger.py`** *(Added)*: Non-blocking background logger writing each AI call's provider, model, feature (`chat`, `flashcards`, `quiz`, `embedding`), token counts, latency, and error status to Supabase without slowing down streaming.
+- **`backend/app/services/multi_model_client.py`**, **`backend/app/api/routes/chat.py`**, **`backend/app/api/routes/study_tools.py`**, **`backend/app/api/routes/documents.py`**: Wired non-blocking usage telemetry into all LLM and embedding paths.
+- **`backend/app/api/routes/admin.py`** *(Added)* & **`backend/main.py`**: Added `GET /admin/me` and `GET /admin/overview?days=1|7|30`.
+- **`frontend/app/(app)/admin/page.tsx`**, **`frontend/components/AdminDashboard.tsx`** *(Added)*, & **`frontend/components/Sidebar.tsx`**: Built the `/admin` dashboard UI and conditionally reveal the **Admin** link in the sidebar only when `/admin/me` returns `is_admin: true`.
+
+### 2-Step Activation Checklist (One-Time)
+1. **Supabase SQL Editor**: Copy and run `backend/db/migration_api_usage.sql` once to create `api_usage_logs`.
+2. **Render Environment Variables**: Add `ADMIN_EMAILS=<your-login-email>` (and optionally in local `backend/.env` for local testing), then let Render redeploy.
+
+

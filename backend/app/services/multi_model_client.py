@@ -10,11 +10,17 @@ Features zero-delay automatic failover if any provider or key hits a rate limit.
 import json
 import logging
 import asyncio
+import time
 from typing import AsyncIterator, Any
 import httpx
 
 from app.core.config import settings
 from app.services.key_rotator import get_groq_key, get_openrouter_key, get_all_groq_keys
+from app.services.usage_logger import (
+    estimate_messages_tokens,
+    estimate_tokens,
+    log_api_usage,
+)
 from app.services.gemini_client import (
     generate_stream as gemini_generate_stream,
     generate_text as gemini_generate_text,
@@ -31,6 +37,10 @@ GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 async def stream_openrouter_deepseek(
     messages: list[dict],
     model: str = "deepseek/deepseek-chat",
+    *,
+    user_id: str | None = None,
+    user_email: str | None = None,
+    endpoint: str = "chat",
 ) -> AsyncIterator[dict]:
     api_key = get_openrouter_key()
     if not api_key:
@@ -55,16 +65,34 @@ async def stream_openrouter_deepseek(
         "model": model,
         "messages": formatted_messages,
         "stream": True,
+        "stream_options": {"include_usage": True},
         "temperature": 0.3,
     }
+
+    t0 = time.perf_counter()
+    output_acc = ""
+    usage_data: dict[str, Any] = {}
 
     async with httpx.AsyncClient(timeout=45.0) as client:
         async with client.stream("POST", OPENROUTER_URL, headers=headers, json=payload) as response:
             if response.status_code == 429:
+                log_api_usage(
+                    provider="openrouter", model=model, endpoint=endpoint,
+                    status="error", user_id=user_id, user_email=user_email,
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                    error_detail="HTTP 429 Rate Limited",
+                )
                 raise ValueError("OpenRouter Rate Limited (429)")
             if response.status_code != 200:
                 body = await response.aread()
-                raise ValueError(f"OpenRouter Error {response.status_code}: {body.decode()}")
+                err_msg = f"OpenRouter Error {response.status_code}: {body.decode()}"
+                log_api_usage(
+                    provider="openrouter", model=model, endpoint=endpoint,
+                    status="error", user_id=user_id, user_email=user_email,
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                    error_detail=err_msg,
+                )
+                raise ValueError(err_msg)
 
             async for line in response.aiter_lines():
                 line = line.strip()
@@ -74,12 +102,32 @@ async def stream_openrouter_deepseek(
                         break
                     try:
                         chunk_data = json.loads(data_str)
-                        delta = chunk_data.get("choices", [{}])[0].get("delta", {})
+                        if isinstance(chunk_data.get("usage"), dict):
+                            usage_data = chunk_data["usage"]
+                        choices = chunk_data.get("choices") or []
+                        delta = choices[0].get("delta", {}) if choices else {}
                         text = delta.get("content", "")
                         if text:
+                            output_acc += text
                             yield {"type": "text", "content": text}
                     except Exception:
                         continue
+
+    prompt_toks = usage_data.get("prompt_tokens") or estimate_messages_tokens(formatted_messages)
+    completion_toks = usage_data.get("completion_tokens") or estimate_tokens(output_acc)
+    total_toks = usage_data.get("total_tokens") or (prompt_toks + completion_toks)
+    log_api_usage(
+        provider="openrouter",
+        model=model,
+        endpoint=endpoint,
+        status="ok",
+        user_id=user_id,
+        user_email=user_email,
+        prompt_tokens=prompt_toks,
+        completion_tokens=completion_toks,
+        total_tokens=total_toks,
+        latency_ms=int((time.perf_counter() - t0) * 1000),
+    )
 
 
 GROQ_MODELS = [
@@ -92,6 +140,10 @@ GROQ_MODELS = [
 async def stream_groq_qwen(
     messages: list[dict],
     model: str = "qwen/qwen3.8-27b",
+    *,
+    user_id: str | None = None,
+    user_email: str | None = None,
+    endpoint: str = "chat",
 ) -> AsyncIterator[dict]:
     all_groq_keys = get_all_groq_keys()
     if not all_groq_keys:
@@ -117,6 +169,7 @@ async def stream_groq_qwen(
             "model": target_model,
             "messages": formatted_messages,
             "stream": True,
+            "stream_options": {"include_usage": True},
             "temperature": 0.3,
         }
         if target_model.startswith("openai/gpt-oss"):
@@ -131,21 +184,37 @@ async def stream_groq_qwen(
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             }
+            t0 = time.perf_counter()
 
             try:
                 async with httpx.AsyncClient(timeout=25.0) as client:
                     async with client.stream("POST", GROQ_URL, headers=headers, json=payload) as response:
                         if response.status_code == 429:
                             logger.warning(f"Groq model {target_model} key {attempt_idx + 1} hit 429, trying next key/model...")
+                            log_api_usage(
+                                provider="groq", model=target_model, endpoint=endpoint,
+                                status="error", user_id=user_id, user_email=user_email,
+                                latency_ms=int((time.perf_counter() - t0) * 1000),
+                                error_detail="HTTP 429 Rate Limited",
+                            )
                             last_err = ValueError(f"Groq Rate Limited ({target_model})")
                             continue
                         if response.status_code != 200:
                             body = await response.aread()
-                            logger.warning(f"Groq Model {target_model} Error {response.status_code}: {body.decode()}")
+                            err_text = body.decode()
+                            logger.warning(f"Groq Model {target_model} Error {response.status_code}: {err_text}")
+                            log_api_usage(
+                                provider="groq", model=target_model, endpoint=endpoint,
+                                status="error", user_id=user_id, user_email=user_email,
+                                latency_ms=int((time.perf_counter() - t0) * 1000),
+                                error_detail=f"HTTP {response.status_code}: {err_text}",
+                            )
                             last_err = ValueError(f"Groq Error {response.status_code}")
                             break  # try next model variant
 
                         _acc = ""
+                        usage_data: dict[str, Any] = {}
+                        truncated = False
                         async for line in response.aiter_lines():
                             line = line.strip()
                             if line.startswith("data: "):
@@ -154,7 +223,13 @@ async def stream_groq_qwen(
                                     break
                                 try:
                                     chunk_data = json.loads(data_str)
-                                    delta = chunk_data.get("choices", [{}])[0].get("delta", {})
+                                    # Groq sends usage in top-level "usage" or "x_groq.usage"
+                                    if isinstance(chunk_data.get("usage"), dict):
+                                        usage_data = chunk_data["usage"]
+                                    elif isinstance((chunk_data.get("x_groq") or {}).get("usage"), dict):
+                                        usage_data = chunk_data["x_groq"]["usage"]
+                                    choices = chunk_data.get("choices") or []
+                                    delta = choices[0].get("delta", {}) if choices else {}
                                     text = delta.get("content", "")
                                     if text:
                                         _acc += text
@@ -165,14 +240,39 @@ async def stream_groq_qwen(
                                                 if len(tail) >= pl * 3 and tail.count(tail[-pl:]) >= 3:
                                                     logger.warning("Repetition loop detected in Groq output, truncating.")
                                                     yield {"type": "text", "content": "\n\n*(Response truncated — the AI entered a repetition loop.)*"}
-                                                    return
+                                                    truncated = True
+                                                    break
+                                        if truncated:
+                                            break
                                         yield {"type": "text", "content": text}
                                 except Exception:
                                     continue
+
+                        prompt_toks = usage_data.get("prompt_tokens") or estimate_messages_tokens(formatted_messages)
+                        completion_toks = usage_data.get("completion_tokens") or estimate_tokens(_acc)
+                        total_toks = usage_data.get("total_tokens") or (prompt_toks + completion_toks)
+                        log_api_usage(
+                            provider="groq",
+                            model=target_model,
+                            endpoint=endpoint,
+                            status="ok",
+                            user_id=user_id,
+                            user_email=user_email,
+                            prompt_tokens=prompt_toks,
+                            completion_tokens=completion_toks,
+                            total_tokens=total_toks,
+                            latency_ms=int((time.perf_counter() - t0) * 1000),
+                        )
                         return
             except Exception as e:
                 last_err = e
                 logger.warning(f"Groq stream attempt {attempt_idx + 1} ({target_model}) failed: {e}")
+                log_api_usage(
+                    provider="groq", model=target_model, endpoint=endpoint,
+                    status="error", user_id=user_id, user_email=user_email,
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                    error_detail=str(e),
+                )
 
     raise last_err or ValueError("All Groq models/keys rate limited.")
 
@@ -241,6 +341,10 @@ async def stream_multi_provider_text(
     tools: list[Any] = None,
     execute_tool: Any = None,
     preferred_model: str | None = "auto",
+    *,
+    user_id: str | None = None,
+    user_email: str | None = None,
+    endpoint: str = "chat",
 ) -> AsyncIterator[dict]:
     has_openrouter = bool(get_openrouter_key())
     has_groq = bool(get_groq_key())
@@ -249,7 +353,10 @@ async def stream_multi_provider_text(
     if preferred_model == "deepseek" and has_openrouter:
         try:
             yield {"type": "trace", "step": "Running DeepSeek V3…"}
-            async for chunk in stream_openrouter_deepseek(messages, "deepseek/deepseek-chat"):
+            async for chunk in stream_openrouter_deepseek(
+                messages, "deepseek/deepseek-chat",
+                user_id=user_id, user_email=user_email, endpoint=endpoint,
+            ):
                 yield chunk
             return
         except Exception as e:
@@ -259,7 +366,10 @@ async def stream_multi_provider_text(
     if has_groq:
         try:
             yield {"type": "trace", "step": "Thinking (Groq)…"}
-            async for chunk in stream_groq_qwen(messages, GROQ_MODELS[0]):
+            async for chunk in stream_groq_qwen(
+                messages, GROQ_MODELS[0],
+                user_id=user_id, user_email=user_email, endpoint=endpoint,
+            ):
                 yield chunk
             return
         except Exception as e:
@@ -270,7 +380,10 @@ async def stream_multi_provider_text(
         for router_model in ["deepseek/deepseek-chat", "google/gemini-2.0-flash-lite-preview-02-05:free", "meta-llama/llama-3.3-70b-instruct:free"]:
             try:
                 yield {"type": "trace", "step": f"Thinking ({router_model.split('/')[1]})…"}
-                async for chunk in stream_openrouter_deepseek(messages, router_model):
+                async for chunk in stream_openrouter_deepseek(
+                    messages, router_model,
+                    user_id=user_id, user_email=user_email, endpoint=endpoint,
+                ):
                     yield chunk
                 return
             except Exception as e:
@@ -279,16 +392,40 @@ async def stream_multi_provider_text(
     # 3. Tertiary Choice: Gemini AI Studio (with key rotation)
     for cascade_attempt in range(3):
         gemini_hit_429 = False
+        t0 = time.perf_counter()
+        gemini_acc = ""
         try:
             async for chunk in gemini_generate_stream(messages, tools=None, execute_tool=None):
                 if isinstance(chunk, dict) and chunk.get("type") == "error":
                     gemini_hit_429 = True
+                    log_api_usage(
+                        provider="gemini", model=settings.gemini_chat_model, endpoint=endpoint,
+                        status="error", user_id=user_id, user_email=user_email,
+                        latency_ms=int((time.perf_counter() - t0) * 1000),
+                        error_detail=str(chunk.get("message", "Gemini stream error")),
+                    )
                     break
+                if isinstance(chunk, dict) and chunk.get("type") == "text":
+                    gemini_acc += chunk.get("content", "")
                 yield chunk
             if not gemini_hit_429:
+                p_tok = estimate_messages_tokens(messages)
+                c_tok = estimate_tokens(gemini_acc)
+                log_api_usage(
+                    provider="gemini", model=settings.gemini_chat_model, endpoint=endpoint,
+                    status="ok", user_id=user_id, user_email=user_email,
+                    prompt_tokens=p_tok, completion_tokens=c_tok,
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                )
                 return
         except Exception as e:
             logger.warning(f"Gemini stream exception ({e})")
+            log_api_usage(
+                provider="gemini", model=settings.gemini_chat_model, endpoint=endpoint,
+                status="error", user_id=user_id, user_email=user_email,
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+                error_detail=str(e),
+            )
             gemini_hit_429 = True
 
         if gemini_hit_429 and cascade_attempt < 2:
@@ -301,10 +438,21 @@ async def stream_multi_provider_text(
     logger.warning("All cloud LLM APIs temporarily unavailable. Engaging Grounded Fallback Engine...")
     yield {"type": "trace", "step": "Formatting grounded answer…"}
     fallback_text = _generate_grounded_fallback_response(messages)
+    log_api_usage(
+        provider="fallback", model="local-grounded-fallback", endpoint=endpoint,
+        status="ok", user_id=user_id, user_email=user_email,
+        prompt_tokens=0, completion_tokens=0, total_tokens=0, latency_ms=0,
+    )
     yield {"type": "text", "content": fallback_text}
 
 
-def generate_multi_provider_json(prompt: str) -> str:
+def generate_multi_provider_json(
+    prompt: str,
+    *,
+    user_id: str | None = None,
+    user_email: str | None = None,
+    endpoint: str = "study_tools",
+) -> str:
     from app.services.gemini_client import generate_json
     from fastapi import HTTPException
 
@@ -314,6 +462,7 @@ def generate_multi_provider_json(prompt: str) -> str:
         for attempt_idx in range(max(1, len(all_groq_keys))):
             groq_key = get_groq_key()
             if groq_key:
+                t0 = time.perf_counter()
                 try:
                     import httpx
                     headers = {
@@ -331,7 +480,18 @@ def generate_multi_provider_json(prompt: str) -> str:
                     with httpx.Client(timeout=25.0) as client:
                         resp = client.post(GROQ_URL, headers=headers, json=payload)
                         if resp.status_code == 200:
-                            content = resp.json()["choices"][0]["message"]["content"].strip()
+                            data = resp.json()
+                            content = data["choices"][0]["message"]["content"].strip()
+                            usage = data.get("usage") or {}
+                            p_tok = usage.get("prompt_tokens") or estimate_tokens(prompt)
+                            c_tok = usage.get("completion_tokens") or estimate_tokens(content)
+                            log_api_usage(
+                                provider="groq", model=model_name, endpoint=endpoint,
+                                status="ok", user_id=user_id, user_email=user_email,
+                                prompt_tokens=p_tok, completion_tokens=c_tok,
+                                total_tokens=usage.get("total_tokens") or (p_tok + c_tok),
+                                latency_ms=int((time.perf_counter() - t0) * 1000),
+                            )
                             if content.startswith("```"):
                                 content = content.split("```")[1]
                                 if content.startswith("json"):
@@ -339,16 +499,52 @@ def generate_multi_provider_json(prompt: str) -> str:
                             return content.strip()
                         elif resp.status_code == 429:
                             logger.warning(f"Groq Model {model_name} Key {attempt_idx + 1} hit 429, rotating...")
+                            log_api_usage(
+                                provider="groq", model=model_name, endpoint=endpoint,
+                                status="error", user_id=user_id, user_email=user_email,
+                                latency_ms=int((time.perf_counter() - t0) * 1000),
+                                error_detail="HTTP 429 Rate Limited",
+                            )
+                        else:
+                            log_api_usage(
+                                provider="groq", model=model_name, endpoint=endpoint,
+                                status="error", user_id=user_id, user_email=user_email,
+                                latency_ms=int((time.perf_counter() - t0) * 1000),
+                                error_detail=f"HTTP {resp.status_code}",
+                            )
                 except Exception as e:
                     logger.warning(f"Groq JSON generation failed on model {model_name} key {attempt_idx + 1}: {e}")
+                    log_api_usage(
+                        provider="groq", model=model_name, endpoint=endpoint,
+                        status="error", user_id=user_id, user_email=user_email,
+                        latency_ms=int((time.perf_counter() - t0) * 1000),
+                        error_detail=str(e),
+                    )
 
+    t0 = time.perf_counter()
     try:
-        return generate_json(prompt)
+        out = generate_json(prompt)
+        p_tok = estimate_tokens(prompt)
+        c_tok = estimate_tokens(out)
+        log_api_usage(
+            provider="gemini", model=settings.gemini_chat_model, endpoint=endpoint,
+            status="ok", user_id=user_id, user_email=user_email,
+            prompt_tokens=p_tok, completion_tokens=c_tok,
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+        )
+        return out
     except Exception as e:
         logger.warning(f"Gemini generate_json failed ({e}), trying DeepSeek fallback...")
+        log_api_usage(
+            provider="gemini", model=settings.gemini_chat_model, endpoint=endpoint,
+            status="error", user_id=user_id, user_email=user_email,
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+            error_detail=str(e),
+        )
 
     openrouter_key = get_openrouter_key()
     if openrouter_key:
+        t0 = time.perf_counter()
         try:
             import httpx
             headers = {
@@ -363,7 +559,18 @@ def generate_multi_provider_json(prompt: str) -> str:
             with httpx.Client(timeout=25.0) as client:
                 resp = client.post(OPENROUTER_URL, headers=headers, json=payload)
                 if resp.status_code == 200:
-                    content = resp.json()["choices"][0]["message"]["content"].strip()
+                    data = resp.json()
+                    content = data["choices"][0]["message"]["content"].strip()
+                    usage = data.get("usage") or {}
+                    p_tok = usage.get("prompt_tokens") or estimate_tokens(prompt)
+                    c_tok = usage.get("completion_tokens") or estimate_tokens(content)
+                    log_api_usage(
+                        provider="openrouter", model="deepseek/deepseek-chat", endpoint=endpoint,
+                        status="ok", user_id=user_id, user_email=user_email,
+                        prompt_tokens=p_tok, completion_tokens=c_tok,
+                        total_tokens=usage.get("total_tokens") or (p_tok + c_tok),
+                        latency_ms=int((time.perf_counter() - t0) * 1000),
+                    )
                     if content.startswith("```"):
                         content = content.split("```")[1]
                         if content.startswith("json"):
@@ -371,6 +578,12 @@ def generate_multi_provider_json(prompt: str) -> str:
                     return content.strip()
         except Exception as e:
             logger.warning(f"DeepSeek JSON fallback failed: {e}")
+            log_api_usage(
+                provider="openrouter", model="deepseek/deepseek-chat", endpoint=endpoint,
+                status="error", user_id=user_id, user_email=user_email,
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+                error_detail=str(e),
+            )
 
     raise HTTPException(
         status_code=429,

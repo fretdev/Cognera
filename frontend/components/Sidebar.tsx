@@ -6,11 +6,12 @@ import { useEffect, useState } from "react";
 import {
   FileText, Layers, CalendarClock, LogOut,
   PanelLeftClose, PanelLeftOpen, Menu, X, Plus, Trash2, MessageSquare,
-  UserCircle,
+  UserCircle, ShieldCheck,
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import { CogneraMark, CogneraWordmark } from "@/components/brand/CogneraLogo";
 import { listConversations, deleteConversation, type Conversation } from "@/lib/conversations";
+import { apiGet } from "@/lib/api";
 import ThemeToggle from "@/components/ThemeToggle";
 
 const NAV = [
@@ -44,12 +45,21 @@ function SidebarInner({ email, collapsed, onNavigate }: {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [convoError, setConvoError] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
 
   useEffect(() => {
     listConversations()
       .then(d => { setConversations(d); setConvoError(false); })
       .catch(() => setConvoError(true));
   }, [pathname]);
+
+  useEffect(() => {
+    let active = true;
+    apiGet<{ is_admin: boolean }>("/admin/me")
+      .then(res => { if (active) setIsAdmin(Boolean(res?.is_admin)); })
+      .catch(() => { if (active) setIsAdmin(false); });
+    return () => { active = false; };
+  }, [email]);
 
   async function handleDeleteConvo(e: React.MouseEvent, id: string) {
     e.preventDefault(); e.stopPropagation();
@@ -75,6 +85,9 @@ function SidebarInner({ email, collapsed, onNavigate }: {
   });
 
   const groups = groupConversations(conversations);
+  const navItems = isAdmin
+    ? [...NAV, { href: "/admin", label: "Admin", icon: ShieldCheck }]
+    : NAV;
 
   return (
     <div className="flex flex-col flex-1 min-h-0">
@@ -91,7 +104,7 @@ function SidebarInner({ email, collapsed, onNavigate }: {
 
       {/* Nav */}
       <nav className="px-2 space-y-0.5 mb-3">
-        {NAV.map(({ href, label, icon: Icon }) => {
+        {navItems.map(({ href, label, icon: Icon }) => {
           const active = pathname === href;
           return (
             <Link key={href} href={href} onClick={onNavigate}

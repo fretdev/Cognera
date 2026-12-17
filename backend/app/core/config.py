@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     preferred_chat_provider: str = "auto"
 
     cors_origins: str = "http://localhost:3000"
+    admin_emails: str = ""
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
@@ -32,6 +33,14 @@ class Settings(BaseSettings):
             for origin in self.cors_origins.split(",")
             if origin.strip()
         ]
+
+    @property
+    def admin_email_set(self) -> set[str]:
+        return {
+            email.strip().strip('"').strip("'").lower()
+            for email in self.admin_emails.split(",")
+            if email.strip()
+        }
 
 
 settings = Settings()
